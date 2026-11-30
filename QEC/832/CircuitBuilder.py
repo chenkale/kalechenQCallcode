@@ -232,4 +232,4 @@ class CircuitBuilder:
             return outdict
         else:
             return sampler.sample(nshots)
-        
+    

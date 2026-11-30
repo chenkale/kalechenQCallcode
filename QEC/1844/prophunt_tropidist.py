@@ -17,6 +17,10 @@ Run with the PropHunt venv (needs qldpc / stim / PropHunt):
 from __future__ import annotations
 
 import argparse
+import contextlib
+import copy
+import io
+import itertools
 import json
 import os
 import pickle
@@ -72,15 +76,20 @@ def as_binary(mat: np.ndarray, name: str) -> np.ndarray:
 
 
 def build_graph(hx: np.ndarray, hz: np.ndarray,
-                lx: np.ndarray | None, lz: np.ndarray | None) -> PropagationGraph:
-    """Build a PropHunt graph. Prefer qldpc CSSCode (coloration init) when logicals omitted."""
+                lx: np.ndarray | None, lz: np.ndarray | None,
+                return_code: bool = False):
+    """Build a PropHunt graph. Prefer qldpc CSSCode (coloration init) when logicals omitted.
+
+    If return_code is True, returns (PropagationGraph, CSSCode); otherwise just the graph.
+    """
     hx, hz = as_binary(hx, "Hx"), as_binary(hz, "Hz")
     if hx.shape[1] != hz.shape[1]:
         raise ValueError(f"Hx/Hz qubit count mismatch: {hx.shape} vs {hz.shape}")
     if lx is None or lz is None:
         code = CSSCode(hx, hz)
         print(f"CSSCode from Hx/Hz: n={code.num_qubits}, k={code.dimension}")
-        return prop_graph_from_code(code)
+        g = prop_graph_from_code(code)
+        return (g, code) if return_code else g
 
     lx, lz = as_binary(lx, "Lx"), as_binary(lz, "Lz")
     if lx.shape[1] != hx.shape[1] or lz.shape[1] != hx.shape[1]:
@@ -103,10 +112,154 @@ def build_graph(hx: np.ndarray, hz: np.ndarray,
         f"CSSCode n={code.num_qubits}, k={code.dimension}; "
         f"using provided Lx({lx.shape[0]}) Lz({lz.shape[0]})"
     )
-    return g
+    return (g, code) if return_code else g
+
+
+class DepthCappedGraph(PropagationGraph):
+    """PropagationGraph that reports schedules deeper than ``max_depth`` as unschedulable.
+
+    PropHuntCompiler.compile() discards candidates whose to_sched() is None and
+    builds candidates with copy.deepcopy (which keeps this class), so starting
+    the search from one of these keeps every snapshot at depth <= max_depth.
+    """
+
+    max_depth: int | None = None
+
+    def to_sched(self):
+        sched = super().to_sched()
+        if sched is not None and self.max_depth is not None and len(sched) > self.max_depth:
+            return None
+        return sched
+
+
+def solve_depth_schedule(
+    z_checks: dict[int, list[int]],
+    x_checks: dict[int, list[int]],
+    depth: int,
+    seed: int = 0,
+    timeout: float = 60.0,
+) -> dict[tuple[int, int], int]:
+    """Find CNOT times in 0..depth-1 for every (check, data) pair with z3.
+
+    Constraints: a check or a data qubit does at most one CNOT per time step,
+    and every X/Z check pair has an even number of shared data qubits on which
+    the X check acts first (so the interleaved measurements commute).
+    Raises ValueError if no such schedule exists, TimeoutError if undecided.
+    """
+    import z3
+
+    # Canonical order: a seed's schedule then depends only on the checks, not on list order.
+    z_checks = {c: sorted(z_checks[c]) for c in sorted(z_checks)}
+    x_checks = {c: sorted(x_checks[c]) for c in sorted(x_checks)}
+    checks = {**z_checks, **x_checks}
+    by_data: dict[int, list[int]] = {}
+    for c, qs in checks.items():
+        for q in qs:
+            by_data.setdefault(q, []).append(c)
+    lower = max(
+        max(len(qs) for qs in checks.values()),
+        max(len(cs) for cs in by_data.values()),
+    )
+    if depth < lower:
+        raise ValueError(
+            f"depth {depth} is impossible: the heaviest check or busiest data qubit "
+            f"needs {lower} CNOTs (duplicate check rows inflate this)"
+        )
+
+    ctx = z3.Context()  # private context: the same seed gives the same schedule every call
+    at = {
+        (c, q): [z3.Bool(f"x_{c}_{q}_{t}", ctx) for t in range(depth)]
+        for c, qs in checks.items()
+        for q in qs
+    }
+    solver = z3.SolverFor("QF_FD", ctx=ctx)
+    solver.set("random_seed", int(seed))
+    solver.set("timeout", int(timeout * 1000))
+    for slots in at.values():
+        solver.add(z3.PbEq([(b, 1) for b in slots], 1))
+    for t in range(depth):
+        for c, qs in checks.items():
+            solver.add(z3.AtMost(*[at[c, q][t] for q in qs], 1))
+        for q, cs in by_data.items():
+            solver.add(z3.AtMost(*[at[c, q][t] for c in cs], 1))
+    for a, a_qubits in x_checks.items():
+        for b, b_qubits in z_checks.items():
+            parity = None
+            for q in sorted(set(a_qubits) & set(b_qubits)):
+                x_first = z3.Bool(f"xfirst_{a}_{b}_{q}", ctx)
+                for ta in range(depth):
+                    for tb in range(depth):
+                        if ta == tb:
+                            continue
+                        clash = [z3.Not(at[a, q][ta]), z3.Not(at[b, q][tb])]
+                        solver.add(z3.Or(*clash, x_first if ta < tb else z3.Not(x_first)))
+                parity = x_first if parity is None else z3.Xor(parity, x_first)
+            if parity is not None:
+                solver.add(z3.Not(parity))
+
+    result = solver.check()
+    if result == z3.unsat:
+        raise ValueError(f"no valid interleaved schedule of depth <= {depth} exists for these checks")
+    if result != z3.sat:
+        raise TimeoutError(f"z3 did not decide depth {depth} within {timeout}s")
+    model = solver.model()
+    return {
+        key: next(t for t, b in enumerate(slots) if z3.is_true(model.eval(b)))
+        for key, slots in at.items()
+    }
+
+
+def min_cnot_depth(hx: np.ndarray, hz: np.ndarray) -> int:
+    """Lower bound on interleaved CNOT depth: heaviest check or busiest data qubit."""
+    hx, hz = as_binary(hx, "Hx"), as_binary(hz, "Hz")
+    return int(max(
+        hx.sum(axis=1).max(),
+        hz.sum(axis=1).max(),
+        (hx.sum(axis=0) + hz.sum(axis=0)).max(),
+    ))
+
+
+def force_depth(
+    graph: PropagationGraph, depth: int = 7, seed: int = 0, timeout: float = 60.0
+) -> DepthCappedGraph:
+    """Re-schedule ``graph`` to depth <= ``depth`` and cap later PropHunt edits at that depth.
+
+    Keeps the checks and logical operators of ``graph``; only the CNOT order
+    changes. Different ``seed`` values give different schedules.
+    """
+    times = solve_depth_schedule(graph.z_checks, graph.x_checks, depth, seed, timeout)
+    z_checks = {c: sorted(qs, key=lambda q: times[c, q]) for c, qs in graph.z_checks.items()}
+    x_checks = {c: sorted(qs, key=lambda q: times[c, q]) for c, qs in graph.x_checks.items()}
+
+    new = DepthCappedGraph(z_checks, x_checks, [], [], try_depth=True)
+    new.operators = copy.deepcopy(graph.operators)
+    new.max_depth = depth
+    if hasattr(graph, "d"):
+        new.d = graph.d
+    # The constructor orders checks on a data qubit by list position; use the solved times.
+    new.graph.clear_edges()
+    for q, checks in new.data_list.items():
+        for a, b in itertools.combinations(sorted(checks, key=lambda c: times[c, q]), 2):
+            new.graph.add_edge(a, b, data=q, key=q)
+
+    sched = new.to_sched()
+    if sched is None or not PropHuntCompiler(new)._circuit_validity(new):
+        raise RuntimeError(f"internal error: solved schedule is not a valid depth-{depth} schedule")
+    return new
 
 
 def schedule_fingerprint(graph: PropagationGraph) -> tuple:
+    """Identity of the CNOT circuit a graph emits (its check orders if unschedulable).
+
+    Graphs whose check lists differ can still emit the same circuit, because
+    to_sched() lets a check skip ahead when its next data qubit is busy.
+    """
+    sched = graph.to_sched()
+    if sched is not None:
+        return tuple(
+            (int(t), tuple(sorted((int(a), int(b)) for a, b in pairs)))
+            for t, (_gate, pairs) in sorted(sched.items())
+        )
     z = tuple((int(k), tuple(int(q) for q in v)) for k, v in sorted(graph.z_checks.items()))
     x = tuple((int(k), tuple(int(q) for q in v)) for k, v in sorted(graph.x_checks.items()))
     return (z, x)
@@ -155,7 +308,13 @@ def unique_family(history: list[PropagationGraph]) -> list[tuple[int, Propagatio
     return out
 
 
-def certify(stim_path: Path, out_json: Path, threads: int, time_limit: float) -> dict:
+def certify(
+    stim_path: Path,
+    out_json: Path,
+    threads: int,
+    time_limit: float,
+    quiet: bool = False,
+) -> dict:
     if not TROPIDIST_PY.exists():
         raise FileNotFoundError(
             f"tropidist venv missing at {TROPIDIST_PY}; set up tools/tropidist first"
@@ -168,9 +327,10 @@ def certify(stim_path: Path, out_json: Path, threads: int, time_limit: float) ->
         "--threads", str(threads),
         "--time-limit", str(time_limit),
     ]
-    print(f"  tropidist: {' '.join(cmd)}")
+    if not quiet:
+        print(f"  tropidist: {' '.join(cmd)}")
     proc = subprocess.run(cmd, cwd=str(TROPIDIST), capture_output=True, text=True)
-    if proc.stdout.strip():
+    if proc.stdout.strip() and not quiet:
         print(proc.stdout.strip())
     if proc.returncode != 0:
         if proc.stderr.strip():
@@ -191,42 +351,56 @@ def export_and_certify(
     threads: int,
     time_limit: float,
     certify_bases: tuple[str, ...] = ("Z", "X"),
+    quiet: bool = False,
+    parallel_bases: bool = True,
+    save_artifacts: bool = True,
 ) -> dict:
-    outdir.mkdir(parents=True, exist_ok=True)
-    zsch, xsch = graph_to_timing_matrices(graph, nx, nz, n)
-    np.save(outdir / f"{label}_zschedule.npy", zsch)
-    np.save(outdir / f"{label}_xschedule.npy", xsch)
-    with open(outdir / f"{label}_tosched.pkl", "wb") as f:
-        pickle.dump(graph.to_sched(), f)
-    with open(outdir / f"{label}_checks.json", "w") as f:
-        json.dump(
-            {
-                "z_checks": {str(k): v for k, v in graph.z_checks.items()},
-                "x_checks": {str(k): v for k, v in graph.x_checks.items()},
-                "depth": len(graph.to_sched()),
-            },
-            f,
-            indent=2,
-        )
+    """Export a schedule and certify circuit distance with tropidist.
 
+    For bulk runs on these small [[18,*,*]] instances, prefer threads=1 and
+    parallel_bases=True (Z and X as concurrent subprocesses). Extra tropidist
+    threads rarely help here; spending cores across many schedules does.
+    """
+    from concurrent.futures import ThreadPoolExecutor
+
+    outdir.mkdir(parents=True, exist_ok=True)
+    depth = len(graph.to_sched())
+    zsch, xsch = graph_to_timing_matrices(graph, nx, nz, n)
     results = {
         "label": label,
-        "depth": len(graph.to_sched()),
+        "depth": depth,
         "zschedule": str(outdir / f"{label}_zschedule.npy"),
         "xschedule": str(outdir / f"{label}_xschedule.npy"),
         "bases": {},
     }
+    if save_artifacts:
+        np.save(outdir / f"{label}_zschedule.npy", zsch)
+        np.save(outdir / f"{label}_xschedule.npy", xsch)
+        with open(outdir / f"{label}_tosched.pkl", "wb") as f:
+            pickle.dump(graph.to_sched(), f)
+        with open(outdir / f"{label}_checks.json", "w") as f:
+            json.dump(
+                {
+                    "z_checks": {str(k): v for k, v in graph.z_checks.items()},
+                    "x_checks": {str(k): v for k, v in graph.x_checks.items()},
+                    "depth": depth,
+                },
+                f,
+                indent=2,
+            )
+
+    jobs = []
     for basis in certify_bases:
         circ = graph.stim_circ(p, num_rounds=rounds, basis=basis)
         stim_path = outdir / f"{label}_{basis}.stim"
         json_path = outdir / f"{label}_{basis}.json"
         stim_path.write_text(str(circ))
-        print(
-            f"[{label} {basis}] stim detectors={circ.num_detectors} "
-            f"obs={circ.num_observables} depth={results['depth']}"
-        )
-        rec = certify(stim_path, json_path, threads, time_limit)
-        results["bases"][basis] = {
+        jobs.append((basis, stim_path, json_path))
+
+    def _run(job):
+        basis, stim_path, json_path = job
+        rec = certify(stim_path, json_path, threads, time_limit, quiet=quiet)
+        return basis, {
             "status": rec.get("status"),
             "lower_bound": rec.get("lower_bound"),
             "upper_bound": rec.get("upper_bound"),
@@ -235,15 +409,127 @@ def export_and_certify(
             "stim": str(stim_path),
             "json": str(json_path),
         }
-        b = results["bases"][basis]
-        print(
-            f"[{label} {basis}] certified [{b['lower_bound']}, {b['upper_bound']}] "
-            f"status={b['status']} ({b['seconds']:.2f}s)"
-        )
+
+    if parallel_bases and len(jobs) > 1:
+        with ThreadPoolExecutor(max_workers=len(jobs)) as pool:
+            for basis, payload in pool.map(_run, jobs):
+                results["bases"][basis] = payload
+    else:
+        for job in jobs:
+            basis, payload = _run(job)
+            results["bases"][basis] = payload
+
     lbs = [results["bases"][b]["lower_bound"] for b in certify_bases]
     ubs = [results["bases"][b]["upper_bound"] for b in certify_bases]
     results["circuit_distance_interval"] = [min(lbs), min(ubs)]
+    if not quiet:
+        print(
+            f"[{label}] depth={depth} circuit distance "
+            f"{results['circuit_distance_interval']}"
+        )
     return results
+
+
+def export_and_certify_many(
+    jobs: list[dict],
+    max_workers: int | None = None,
+    **certify_kwargs,
+) -> list[dict]:
+    """Certify many schedules concurrently.
+
+    Each job is a dict with keys graph, label, outdir, nx, nz, n plus any
+    export_and_certify overrides. Defaults to quiet=True, threads=1,
+    parallel_bases=True. max_workers defaults to os.cpu_count().
+    """
+    from concurrent.futures import ThreadPoolExecutor
+
+    if max_workers is None:
+        max_workers = os.cpu_count() or 4
+    kwargs = {
+        "rounds": 4,
+        "p": 1e-3,
+        "threads": 1,
+        "time_limit": 60.0,
+        "quiet": True,
+        "parallel_bases": True,
+        "save_artifacts": True,
+    }
+    kwargs.update(certify_kwargs)
+
+    def _one(job: dict) -> dict:
+        local = dict(kwargs)
+        local.update({k: v for k, v in job.items() if k not in {"graph", "label", "outdir", "nx", "nz", "n"}})
+        return export_and_certify(
+            job["graph"], job["label"], Path(job["outdir"]),
+            job["nx"], job["nz"], job["n"], **local,
+        )
+
+    with ThreadPoolExecutor(max_workers=max_workers) as pool:
+        return list(pool.map(_one, jobs))
+
+
+def search_depth_schedules(
+    graph: PropagationGraph,
+    outdir: Path,
+    nx: int,
+    nz: int,
+    n: int,
+    depth: int = 7,
+    seeds=range(20),
+    rounds: int = 4,
+    p: float = 1e-3,
+    threads: int = 4,
+    time_limit: float = 60.0,
+    certify_bases: tuple[str, ...] = ("Z", "X"),
+    stop_at: int | None = None,
+) -> list[dict]:
+    """Certify one depth-``depth`` schedule per seed and return the records, best first.
+
+    Each record is export_and_certify()'s dict plus ``seed`` and ``graph`` (the
+    DepthCappedGraph). Artifacts are written to ``outdir`` as ``d<depth>_seed<NNN>_*``.
+    Seeds that repeat an earlier circuit are skipped. If ``stop_at`` is set, the
+    search ends as soon as a schedule's certified circuit distance reaches it.
+    """
+    outdir = Path(outdir)
+    records: list[dict] = []
+    first_seed: dict[tuple, int] = {}
+    for seed in seeds:
+        try:
+            g = force_depth(graph, depth=depth, seed=seed)
+        except TimeoutError as exc:
+            print(f"seed {seed}: skipped ({exc})")
+            continue
+        fp = schedule_fingerprint(g)
+        if fp in first_seed:
+            print(f"seed {seed}: same circuit as seed {first_seed[fp]}, skipped")
+            continue
+        first_seed[fp] = seed
+        log = io.StringIO()
+        try:
+            with contextlib.redirect_stdout(log):
+                rec = export_and_certify(
+                    g, f"d{depth}_seed{seed:03d}", outdir, nx, nz, n,
+                    rounds, p, threads, time_limit, certify_bases,
+                )
+        except Exception:
+            print(log.getvalue())
+            raise
+        rec["seed"] = seed
+        rec["graph"] = g
+        records.append(rec)
+        per_basis = "  ".join(
+            f"{b} [{rec['bases'][b]['lower_bound']}, {rec['bases'][b]['upper_bound']}]"
+            for b in certify_bases
+        )
+        print(
+            f"seed {seed}: depth {rec['depth']}  {per_basis}  "
+            f"circuit distance {rec['circuit_distance_interval']}"
+        )
+        if stop_at is not None and rec["circuit_distance_interval"][0] >= stop_at:
+            print(f"reached circuit distance {stop_at}; stopping")
+            break
+    records.sort(key=lambda r: (-r["circuit_distance_interval"][0], -r["circuit_distance_interval"][1], r["seed"]))
+    return records
 
 
 def main() -> None:
